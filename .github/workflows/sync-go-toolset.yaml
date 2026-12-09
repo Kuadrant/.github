@@ -15,8 +15,10 @@
 # manual: change GO_MINOR below together with the Dockerfile tags.
 #
 # Release branches are aligned during patch releases, not by this workflow.
-# Requires the org-level secret KUADRANT_DEV_PAT (contents and pull requests
-# write access on the listed repositories).
+# Requires the org-level secret KUADRANT_DEV_PAT with write access to contents,
+# pull requests and workflows on the listed repositories (classic PAT: `repo` and
+# `workflow` scopes). Workflow permission is needed because the bump edits files
+# in .github/workflows.
 #
 name: Sync Go toolset
 

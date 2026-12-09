@@ -23,10 +23,12 @@ tpatch=${BASH_REMATCH[2]}
 export minor tpatch target
 
 # Guard: only repos that build with the image's Go (GOTOOLCHAIN=local). A
-# Dockerfile that still pins GOTOOLCHAIN=goX.Y.Z would conflict with a bumped
-# go.mod (the build fails with "go.mod requires go >= ..."), so skip the repo.
+# Dockerfile that still pins a toolchain, in any form (GOTOOLCHAIN=goX.Y.Z,
+# GOTOOLCHAIN="goX.Y.Z" or the legacy ENV GOTOOLCHAIN goX.Y.Z), would conflict
+# with a bumped go.mod (the build fails with "go.mod requires go >= ..."), so
+# skip the repo.
 pinned=$(grep -rlE --include='Dockerfile*' --include='Containerfile*' \
-  'GOTOOLCHAIN=go[0-9]' "$dir" --exclude-dir=.git 2>/dev/null || true)
+  "GOTOOLCHAIN(=|[[:space:]]+)[\"']?go[0-9]" "$dir" --exclude-dir=.git 2>/dev/null || true)
 if [[ -n $pinned ]]; then
   echo "SKIP: Dockerfile(s) still pin GOTOOLCHAIN=goX.Y.Z (expected GOTOOLCHAIN=local):" >&2
   echo "$pinned" | sed "s#^$dir/#  #" >&2
