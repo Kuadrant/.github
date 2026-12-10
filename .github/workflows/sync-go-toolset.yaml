@@ -1,0 +1,202 @@
+# Keeps the Go version of Kuadrant's Go repositories in lockstep with the
+# Red Hat ubi9/go-toolset image used by the downstream (Konflux) build.
+#
+# Convention in each repository:
+#   - Dockerfile: FROM ubi9/go-toolset:<minor> with ENV GOTOOLCHAIN=local
+#     (builds with the image's Red Hat Go; no patch version in the file)
+#   - go.mod:     go <minor>.<patch>   (= the Go version in the image)
+#   - CI:         GOTOOLCHAIN: go<minor>.<patch>
+#
+# Daily, this workflow reads the Go version of ubi9/go-toolset:<minor> from
+# the Red Hat container catalog and, for every repository whose main branch is
+# behind, opens a pull request bumping go.mod and CI (see
+# .github/scripts/sync-go-toolset.sh). Repositories whose Dockerfiles still pin
+# a toolchain (GOTOOLCHAIN=goX.Y.Z) or the go-toolset image to a patch tag or
+# digest are skipped. Minor upgrades (e.g. 1.27 -> 1.28) stay manual: change
+# GO_MINOR below together with the Dockerfile tags.
+#
+# Release branches are aligned during patch releases, not by this workflow.
+#
+# Authenticates as the "Kuadrant PR Bot" GitHub App (installed on the listed
+# repositories with Contents, Pull requests and Workflows write). Each matrix job
+# mints a short-lived token for its repository; commits are created through the
+# API with sign-commits, so GitHub signs them (required by repositories that
+# enforce signed commits). Requires, limited to this repository:
+#   - org variable KUADRANT_PR_BOT_CLIENT_ID (the app's Client ID)
+#   - org secret   KUADRANT_PR_BOT_PRIVATE_KEY (the app's private key)
+#
+name: Sync Go toolset
+
+on:
+  schedule:
+    - cron: '17 6 * * *' # daily, 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Show the changes without opening pull requests
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GO_MINOR: '1.27'
+
+jobs:
+  # ──────────────────────────────────────────────────────────────
+  # Job 1: Resolve the Go version shipped in ubi9/go-toolset:<minor>
+  # ──────────────────────────────────────────────────────────────
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ubi.outputs.version }}
+    steps:
+      - name: Read Go version from the Red Hat container catalog
+        id: ubi
+        run: |
+          # The downstream build runs natively on every architecture below, and
+          # hermetically: it can't download a newer toolchain. Only bump when
+          # all architectures already ship the same Go version.
+          versions=()
+          for arch in amd64 arm64 ppc64le s390x; do
+            url="https://catalog.redhat.com/api/containers/v1/repositories/registry/registry.access.redhat.com/repository/ubi9/go-toolset/images?filter=repositories.tags.name==${GO_MINOR}%20and%20architecture==${arch}&page_size=1&sort_by=creation_date%5Bdesc%5D"
+            v=$(curl -fsSL --retry 3 "$url" \
+              | jq -r '.data[0].parsed_data.env_variables[]? | select(startswith("VERSION=")) | sub("^VERSION=";"")')
+            if ! [[ $v =~ ^${GO_MINOR//./\\.}\.[0-9]+$ ]]; then
+              echo "::error::unexpected Go version from catalog for ${arch}: '${v}'"
+              exit 1
+            fi
+            echo "ubi9/go-toolset:${GO_MINOR} (${arch}) ships Go ${v}" | tee -a "$GITHUB_STEP_SUMMARY"
+            versions+=("$v")
+          done
+          if [[ $(printf '%s\n' "${versions[@]}" | sort -u | wc -l) -ne 1 ]]; then
+            echo "::warning::architectures ship different Go versions (${versions[*]}); skipping until they agree"
+            exit 0
+          fi
+          echo "version=${versions[0]}" >> "$GITHUB_OUTPUT"
+
+  # ──────────────────────────────────────────────────────────────
+  # Job 2: Open a bump pull request in each repository that is behind
+  # ──────────────────────────────────────────────────────────────
+  sync:
+    needs: resolve
+    # Skipped when the architectures don't agree on a version yet.
+    if: needs.resolve.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - authorino
+          - authorino-operator
+          - developer-portal-controller
+          - dns-operator
+          - kuadrant-console-plugin
+          - kuadrant-operator
+          - limitador-operator
+          - mcp-gateway
+          - policy-machinery
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Check app credentials
+        env:
+          CLIENT_ID: ${{ vars.KUADRANT_PR_BOT_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.KUADRANT_PR_BOT_PRIVATE_KEY }}
+        run: |
+          if [[ -z $CLIENT_ID || -z $PRIVATE_KEY ]]; then
+            echo "::error::org variable KUADRANT_PR_BOT_CLIENT_ID and org secret KUADRANT_PR_BOT_PRIVATE_KEY must be available to this repository"
+            exit 1
+          fi
+      - name: Create token for Kuadrant/${{ matrix.repo }}
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # ratchet:actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.KUADRANT_PR_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.KUADRANT_PR_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Check out this repository (for the sync script)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # ratchet:actions/checkout@v5
+        with:
+          path: org
+          persist-credentials: false
+      - name: Check out Kuadrant/${{ matrix.repo }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # ratchet:actions/checkout@v5
+        with:
+          repository: Kuadrant/${{ matrix.repo }}
+          ref: main
+          path: target
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+      - name: Bump Go to ${{ env.VERSION }}
+        run: org/.github/scripts/sync-go-toolset.sh target "$VERSION"
+      - name: Show changes
+        run: git -C target diff
+      - name: Create pull request
+        if: ${{ !inputs.dry-run }}
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # ratchet:peter-evans/create-pull-request@v7
+        with:
+          path: target
+          token: ${{ steps.app-token.outputs.token }}
+          commit-message: "chore: upgrade to Go ${{ env.VERSION }}"
+          # Commit through the API as the app, so GitHub signs it (author and
+          # committer are the app's bot user; the action ignores those inputs).
+          sign-commits: true
+          signoff: true
+          base: main
+          branch: chore/sync-go-toolset
+          delete-branch: true
+          title: "chore: upgrade to Go ${{ env.VERSION }}"
+          body: |
+            Automated Go patch upgrade.
+
+            `registry.access.redhat.com/ubi9/go-toolset:${{ env.GO_MINOR }}` now ships Go **${{ env.VERSION }}**. This is the image used by the downstream build and, with `GOTOOLCHAIN=local`, by this repository's Dockerfile. This PR updates:
+
+            - the `go` directive in `go.mod`
+            - `GOTOOLCHAIN` in the CI workflows
+
+            The Dockerfile needs no change: `ubi9/go-toolset:${{ env.GO_MINOR }}` already provides Go ${{ env.VERSION }}.
+
+            ${{ (matrix.repo == 'policy-machinery' || matrix.repo == 'kuadrant-operator') && '**Merge order:** policy-machinery''s `go` directive is a minimum for its consumers. Merge the policy-machinery PR together with, or after, the matching kuadrant-operator PR.' || '' }}
+
+            Auto-generated by [sync-go-toolset](https://github.com/Kuadrant/.github/actions/workflows/sync-go-toolset.yaml).
+          labels: dependencies
+
+  # ──────────────────────────────────────────────────────────────
+  # Job 3: Report failures of scheduled runs in a tracking issue
+  # ──────────────────────────────────────────────────────────────
+  report-failure:
+    needs: [resolve, sync]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="sync-go-toolset workflow is failing"
+          number=$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+            --jq "map(select(.title == \"${title}\")) | .[0].number // empty")
+          if [[ -n $number ]]; then
+            gh issue comment "$number" --body "Failed again: ${RUN_URL}"
+          else
+            gh issue create --title "$title" --body "The scheduled [sync-go-toolset](${{ github.server_url }}/${{ github.repository }}/actions/workflows/sync-go-toolset.yaml) run failed: ${RUN_URL}
+
+          Check the failed job's log. Close this issue once the workflow passes again; later failures will open a new one."
+          fi
