@@ -11,14 +11,19 @@
 # the Red Hat container catalog and, for every repository whose main branch is
 # behind, opens a pull request bumping go.mod and CI (see
 # .github/scripts/sync-go-toolset.sh). Repositories whose Dockerfiles still pin
-# GOTOOLCHAIN=goX.Y.Z are skipped. Minor upgrades (e.g. 1.27 -> 1.28) stay
-# manual: change GO_MINOR below together with the Dockerfile tags.
+# a toolchain (GOTOOLCHAIN=goX.Y.Z) or the go-toolset image to a patch tag or
+# digest are skipped. Minor upgrades (e.g. 1.27 -> 1.28) stay manual: change
+# GO_MINOR below together with the Dockerfile tags.
 #
 # Release branches are aligned during patch releases, not by this workflow.
-# Requires the org-level secret KUADRANT_DEV_PAT with write access to contents,
-# pull requests and workflows on the listed repositories (classic PAT: `repo` and
-# `workflow` scopes). Workflow permission is needed because the bump edits files
-# in .github/workflows.
+#
+# Authenticates as the "Kuadrant PR Bot" GitHub App (installed on the listed
+# repositories with Contents, Pull requests and Workflows write). Each matrix job
+# mints a short-lived token for its repository; commits are created through the
+# API with sign-commits, so GitHub signs them (required by repositories that
+# enforce signed commits). Requires, limited to this repository:
+#   - org variable KUADRANT_PR_BOT_CLIENT_ID (the app's Client ID)
+#   - org secret   KUADRANT_PR_BOT_PRIVATE_KEY (the app's private key)
 #
 name: Sync Go toolset
 
@@ -101,14 +106,26 @@ jobs:
     env:
       VERSION: ${{ needs.resolve.outputs.version }}
     steps:
-      - name: Check token
+      - name: Check app credentials
         env:
-          TOKEN: ${{ secrets.KUADRANT_DEV_PAT }}
+          CLIENT_ID: ${{ vars.KUADRANT_PR_BOT_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.KUADRANT_PR_BOT_PRIVATE_KEY }}
         run: |
-          if [[ -z $TOKEN ]]; then
-            echo "::error::secret KUADRANT_DEV_PAT is not available to this repository"
+          if [[ -z $CLIENT_ID || -z $PRIVATE_KEY ]]; then
+            echo "::error::org variable KUADRANT_PR_BOT_CLIENT_ID and org secret KUADRANT_PR_BOT_PRIVATE_KEY must be available to this repository"
             exit 1
           fi
+      - name: Create token for Kuadrant/${{ matrix.repo }}
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # ratchet:actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.KUADRANT_PR_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.KUADRANT_PR_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
       - name: Check out this repository (for the sync script)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # ratchet:actions/checkout@v5
         with:
@@ -120,7 +137,7 @@ jobs:
           repository: Kuadrant/${{ matrix.repo }}
           ref: main
           path: target
-          token: ${{ secrets.KUADRANT_DEV_PAT }}
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
       - name: Bump Go to ${{ env.VERSION }}
         run: org/.github/scripts/sync-go-toolset.sh target "$VERSION"
@@ -131,12 +148,11 @@ jobs:
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # ratchet:peter-evans/create-pull-request@v7
         with:
           path: target
-          token: ${{ secrets.KUADRANT_DEV_PAT }}
+          token: ${{ steps.app-token.outputs.token }}
           commit-message: "chore: upgrade to Go ${{ env.VERSION }}"
-          committer: kuadrant-dev <kuadrant-dev@redhat.com>
-          author: kuadrant-dev <kuadrant-dev@redhat.com>
-          # No sign-commits: it has no effect with a personal access token
-          # (commits stay unsigned); signing would need a GitHub App token.
+          # Commit through the API as the app, so GitHub signs it (author and
+          # committer are the app's bot user; the action ignores those inputs).
+          sign-commits: true
           signoff: true
           base: main
           branch: chore/sync-go-toolset

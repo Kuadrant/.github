@@ -35,6 +35,17 @@ if [[ -n $pinned ]]; then
   exit 0
 fi
 
+# Guard: the go-toolset builder must float on its minor tag (e.g.
+# ubi9/go-toolset:1.27). A patch tag (go-toolset:1.27.3) or a digest pins an
+# older Go than the target, which GOTOOLCHAIN=local cannot exceed.
+imgpinned=$(grep -rlE --include='Dockerfile*' --include='Containerfile*' \
+  'go-toolset:[0-9]+\.[0-9]+\.[0-9]+|go-toolset(:[^[:space:]@]*)?@sha256:' "$dir" --exclude-dir=.git 2>/dev/null || true)
+if [[ -n $imgpinned ]]; then
+  echo "SKIP: Dockerfile(s) pin the go-toolset image to a patch tag or digest (expected go-toolset:<minor>):" >&2
+  echo "$imgpinned" | sed "s#^$dir/#  #" >&2
+  exit 0
+fi
+
 while IFS= read -r -d '' f; do
   perl -i -pe '
     if (/^go (\d+\.\d+)\.(\d+)$/ && $1 eq $ENV{minor} && $2 < $ENV{tpatch}) {
